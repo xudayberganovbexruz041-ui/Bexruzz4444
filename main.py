@@ -16,9 +16,9 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 logging.basicConfig(level=logging.INFO)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
+BOT_TOKEN = "8949593107:AAEMV1fosaGKiNkyiaEoFkTUuCogBKbtGqA"
+ADMIN_ID = 7825563654
+ADMIN_USERNAME = "Bexr7zz"
 PREMIUM_DAYS = 30  # Premium muddati (kun)
 NOTIFY_BEFORE_DAYS = 3  # Muddat tugashidan necha kun oldin xabar
 PAGE_SIZE = 10  # Ro'yxatda bir sahifada nechta element ko'rsatilishi
