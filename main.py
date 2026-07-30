@@ -16,13 +16,14 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 logging.basicConfig(level=logging.INFO)
 
-BOT_TOKEN = "8949593107:AAEMV1fosaGKiNkyiaEoFkTUuCogBKbtGqA"
-ADMIN_ID = 7825563654
-ADMIN_USERNAME = "Bexr7zz"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 PREMIUM_DAYS = 30  # Premium muddati (kun)
 NOTIFY_BEFORE_DAYS = 3  # Muddat tugashidan necha kun oldin xabar
 PAGE_SIZE = 10  # Ro'yxatda bir sahifada nechta element ko'rsatilishi
 REFERRAL_BONUS = 500  # Har bir referal uchun beriladigan bonus (so'm)
+DAILY_BONUS_DEFAULT = 200  # Kunlik bonus uchun boshlang'ich qiymat (so'm)
 BOT_USERNAME = ""  # run_bot() ichida avtomatik to'ldiriladi
 
 if not BOT_TOKEN:
@@ -41,6 +42,15 @@ CREATE TABLE IF NOT EXISTS channels (
     channel_id TEXT,
     title TEXT,
     link TEXT
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS manual_confirmations (
+    user_id INTEGER,
+    channel_id TEXT,
+    confirmed_at TEXT,
+    PRIMARY KEY (user_id, channel_id)
 )
 """)
 
@@ -106,6 +116,8 @@ for sql in [
     "ALTER TABLE premium_users ADD COLUMN notified INTEGER DEFAULT 0",
     "ALTER TABLE users ADD COLUMN balance INTEGER DEFAULT 0",
     "ALTER TABLE users ADD COLUMN referred_by INTEGER",
+    "ALTER TABLE users ADD COLUMN last_daily_bonus TEXT",
+    "ALTER TABLE channels ADD COLUMN type TEXT DEFAULT 'telegram'",
 ]:
     try:
         cursor.execute(sql)
@@ -137,9 +149,11 @@ class CodeSearch(StatesGroup):
     waiting_for_code = State()
 
 class AdminChannel(StatesGroup):
+    waiting_for_type = State()
     waiting_for_id = State()
-    waiting_for_username = State()
     waiting_for_link = State()
+    waiting_for_manual_title = State()
+    waiting_for_manual_link = State()
 
 class AdminDeleteMedia(StatesGroup):
     waiting_for_code = State()
@@ -165,6 +179,10 @@ class AdminManage(StatesGroup):
     waiting_for_add_id = State()
     waiting_for_remove_id = State()
 
+class AdminBonusChange(StatesGroup):
+    waiting_for_referral_bonus = State()
+    waiting_for_daily_bonus = State()
+
 # --- HELPER FUNKSIYALAR ---
 def is_premium_user(user_id: int) -> bool:
     cursor.execute(
@@ -177,7 +195,6 @@ def is_premium_user(user_id: int) -> bool:
     if row[1]:
         expire = datetime.fromisoformat(row[1])
         if datetime.now() > expire:
-            # Muddati o'tgan — o'chirib yuboramiz
             cursor.execute("DELETE FROM premium_users WHERE user_id=?", (user_id,))
             conn.commit()
             return False
@@ -192,7 +209,6 @@ def get_expire_date(user_id: int) -> str | None:
     return None
 
 def get_premium_price(days: int = 30) -> str:
-    """Admin panelidan o'zgartiriladigan premium narxini qaytaradi (tarif bo'yicha)."""
     cursor.execute("SELECT value FROM settings WHERE key=?", (f"premium_price_{days}",))
     row = cursor.fetchone()
     if row:
@@ -206,8 +222,31 @@ def set_premium_price(price: str, days: int = 30):
     )
     conn.commit()
 
+def get_referral_bonus() -> int:
+    cursor.execute("SELECT value FROM settings WHERE key='referral_bonus'")
+    row = cursor.fetchone()
+    return int(row[0]) if row else REFERRAL_BONUS
+
+def set_referral_bonus(amount: int):
+    cursor.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('referral_bonus', ?)",
+        (str(amount),)
+    )
+    conn.commit()
+
+def get_daily_bonus_amount() -> int:
+    cursor.execute("SELECT value FROM settings WHERE key='daily_bonus_amount'")
+    row = cursor.fetchone()
+    return int(row[0]) if row else DAILY_BONUS_DEFAULT
+
+def set_daily_bonus_amount(amount: int):
+    cursor.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('daily_bonus_amount', ?)",
+        (str(amount),)
+    )
+    conn.commit()
+
 def is_bot_admin(user_id: int) -> bool:
-    """ADMIN_ID (asosiy/super admin) yoki admins jadvalidagi foydalanuvchi bo'lsa True qaytaradi."""
     if user_id == ADMIN_ID:
         return True
     cursor.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
@@ -229,18 +268,15 @@ def get_admins_list():
     return cursor.fetchall()
 
 def get_card_info() -> tuple[str, str]:
-    """Admin panelidan kiritilgan plastik karta raqami va egasining ismini qaytaradi."""
     cursor.execute("SELECT value FROM settings WHERE key='card_number'")
     row = cursor.fetchone()
     card_number = row[0] if row else "❗️ Karta raqami hali kiritilmagan"
-
     cursor.execute("SELECT value FROM settings WHERE key='card_holder'")
     row2 = cursor.fetchone()
     card_holder = row2[0] if row2 else ""
     return card_number, card_holder
 
 def set_card_info(card_number: str | None = None, card_holder: str | None = None):
-    """Admin panel orqali karta raqami va/yoki egasi ismini yangilaydi."""
     if card_number is not None:
         cursor.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('card_number', ?)",
@@ -267,9 +303,6 @@ def remove_premium(user_id: int):
     conn.commit()
 
 async def get_channel_link(ch_id: str, link: str) -> str | None:
-    """Kanal uchun bosiladigan link qaytaradi. Agar link bazada saqlanmagan
-    bo'lsa, bot admin bo'lgan taqdirda avtomatik invite link yaratadi va
-    keyingi safar uchun bazaga yozib qo'yadi."""
     if link:
         return link
     try:
@@ -278,7 +311,8 @@ async def get_channel_link(ch_id: str, link: str) -> str | None:
         cursor.execute("UPDATE channels SET link=? WHERE channel_id=?", (invite.invite_link, ch_id))
         conn.commit()
         return invite.invite_link
-    except Exception:
+    except Exception as e:
+        logging.error(f"Kanal ({ch_id}) uchun invite link yaratib bo'lmadi: {e}")
         return None
 
 # --- TUGMALAR ---
@@ -288,68 +322,113 @@ def main_menu(user_id: int = 0):
             [KeyboardButton(text="🎬 Kinolar"), KeyboardButton(text="📺 Seriallar")],
             [KeyboardButton(text="⛩ Anime va Multfilm")],
             [KeyboardButton(text="🔍 Kod orqali qidirish"), KeyboardButton(text="🌟 Premium")],
-            [KeyboardButton(text="🎁 Referal dasturi")]
+            [KeyboardButton(text="🎁 Referal dasturi"), KeyboardButton(text="📅 Kunlik bonus")]
         ],
         resize_keyboard=True
     )
 
-def admin_menu():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="➕ Kino/Serial/Anime qo'shish")],
-            [KeyboardButton(text="🗑 Kino/Serial/Anime o'chirish")],
-            [KeyboardButton(text="📢 Kanal qo'shish"), KeyboardButton(text="🗑 Kanal o'chirish")],
-            [KeyboardButton(text="📋 Kanallar ro'yxati")],
-            [KeyboardButton(text="👥 Premium berish"), KeyboardButton(text="❌ Premium olish")],
-            [KeyboardButton(text="📊 Premium ro'yxati")],
-            [KeyboardButton(text="💰 Premium narxini o'zgartirish")],
-            [KeyboardButton(text="💳 Karta raqamini o'zgartirish")],
-            [KeyboardButton(text="👨‍💼 Adminlar")],
-            [KeyboardButton(text="📊 Statistika")],
-            [KeyboardButton(text="🗄 Zaxira olish")],
-            [KeyboardButton(text="📣 Xabar yuborish")],
-            [KeyboardButton(text="🏠 Bosh menyu")]
-        ],
-        resize_keyboard=True
-    )
+def is_super_admin(user_id: int) -> bool:
+    return user_id == ADMIN_ID
+
+def admin_menu(user_id: int = 0):
+    rows = [
+        [KeyboardButton(text="➕ Kino/Serial/Anime qo'shish")],
+        [KeyboardButton(text="🗑 Kino/Serial/Anime o'chirish")],
+        [KeyboardButton(text="📢 Kanal qo'shish"), KeyboardButton(text="🗑 Kanal o'chirish")],
+        [KeyboardButton(text="📋 Kanallar ro'yxati")],
+        [KeyboardButton(text="👥 Premium berish"), KeyboardButton(text="❌ Premium olish")],
+        [KeyboardButton(text="📊 Premium ro'yxati")],
+        [KeyboardButton(text="📊 Statistika")],
+        [KeyboardButton(text="📣 Xabar yuborish")],
+    ]
+    if is_super_admin(user_id):
+        rows.append([KeyboardButton(text="💰 Premium narxini o'zgartirish")])
+        rows.append([KeyboardButton(text="💳 Karta raqamini o'zgartirish")])
+        rows.append([KeyboardButton(text="🎁 Referal bonusini o'zgartirish")])
+        rows.append([KeyboardButton(text="📅 Kunlik bonusni o'zgartirish")])
+        rows.append([KeyboardButton(text="👨‍💼 Adminlar")])
+        rows.append([KeyboardButton(text="🗄 Zaxira olish")])
+    rows.append([KeyboardButton(text="🏠 Bosh menyu")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 # --- MAJBURIY OBUNA TEKSHIRISH ---
+# Kanallar turi:
+#   'telegram' — Telegram kanal yoki guruh (API orqali obuna tekshiriladi)
+#   'bot'      — Telegram bot (foydalanuvchi o'zi tasdiqlaydi — "✅ Bosdim")
+#   'instagram'— Instagram yoki boshqa tashqi havola (foydalanuvchi o'zi tasdiqlaydi)
+#   'manual'   — Eski tizimdan qolgan (bot/instagram kabi ishlanadi)
+
 async def check_subscriptions(user_id: int):
-    cursor.execute("SELECT channel_id, link, title FROM channels")
+    cursor.execute("SELECT channel_id, link, title, type FROM channels")
     channels = cursor.fetchall()
     unsubscribed = []
-    for ch_id, link, title in channels:
+    for ch_id, link, title, ch_type in channels:
+        # Bot, Instagram va manual — foydalanuvchi o'zi tasdiqlaydi
+        if ch_type in ("bot", "instagram", "manual"):
+            cursor.execute(
+                "SELECT 1 FROM manual_confirmations WHERE user_id=? AND channel_id=?",
+                (user_id, ch_id)
+            )
+            if not cursor.fetchone():
+                unsubscribed.append((ch_id, link, title, ch_type))
+            continue
+        # Telegram kanal yoki guruh — API orqali tekshiramiz
         try:
-            # Raqamli ID bo'lsa int ga aylantir (maxfiy kanallar uchun zarur)
             chat_id = int(ch_id) if str(ch_id).lstrip("-").isdigit() else ch_id
             member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
             if member.status in ["left", "kicked"]:
-                unsubscribed.append((ch_id, link, title))
-        except Exception:
-            # Bot kanalda admin bo'lmasa — obunani talab qil
-            unsubscribed.append((ch_id, link, title))
+                unsubscribed.append((ch_id, link, title, ch_type))
+        except Exception as e:
+            logging.error(f"'{title}' ({ch_id}) kanalida obunani tekshirib bo'lmadi: {e}")
+            unsubscribed.append((ch_id, link, title, ch_type))
     return unsubscribed
+
+async def build_subscription_keyboard(unsub) -> InlineKeyboardMarkup:
+    """Majburiy obuna tugmalarini yasaydi:
+    - telegram: kanal/guruh havolasi (API tekshiruvi)
+    - bot: bot havolasi + "✅ Bosdim" tugmasi
+    - instagram: Instagram havolasi + "✅ Bosdim" tugmasi
+    - manual: eski tizim (bot/instagram kabi)
+    """
+    buttons = []
+    for ch_id, link, title, ch_type in unsub:
+        if ch_type in ("bot", "instagram", "manual"):
+            row = []
+            if ch_type == "bot":
+                icon = "🤖"
+            elif ch_type == "instagram":
+                icon = "📸"
+            else:
+                icon = "🔗"
+            if link:
+                row.append(InlineKeyboardButton(text=f"{icon} {title}", url=link))
+            row.append(InlineKeyboardButton(text="✅ Bosdim", callback_data=f"confirm_manual_{ch_id}"))
+            buttons.append(row)
+        else:
+            # telegram — kanal yoki guruh
+            real_link = await get_channel_link(ch_id, link)
+            if real_link:
+                buttons.append([InlineKeyboardButton(text=f"📢 {title}", url=real_link)])
+            else:
+                buttons.append([InlineKeyboardButton(text=f"📢 {title}", callback_data="noop")])
+    buttons.append([InlineKeyboardButton(text="✅ Tekshirish", callback_data="check_sub")])
+    buttons.append([InlineKeyboardButton(text="🌟 Premium tarifga obuna bo'lish", callback_data="req_premium")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 # --- FON VAZIFA: PREMIUM TEKSHIRISH ---
 async def premium_checker():
-    """Har 12 soatda bir marta premium muddatlarini tekshiradi."""
     while True:
         await asyncio.sleep(12 * 3600)
         try:
             now = datetime.now()
             notify_threshold = now + timedelta(days=NOTIFY_BEFORE_DAYS)
-
-            # Muddati tugaganlarni o'chirish va xabar yuborish
             cursor.execute("SELECT user_id, expire_date FROM premium_users")
             all_users = cursor.fetchall()
-
             for user_id, expire_str in all_users:
                 if not expire_str:
                     continue
                 expire = datetime.fromisoformat(expire_str)
-
                 if now > expire:
-                    # Muddati tugagan — o'chirish
                     cursor.execute("DELETE FROM premium_users WHERE user_id=?", (user_id,))
                     conn.commit()
                     try:
@@ -361,18 +440,12 @@ async def premium_checker():
                         )
                     except Exception:
                         pass
-
                 elif expire <= notify_threshold:
-                    # Muddat yaqinlashmoqda — eslatma (faqat bir marta)
-                    cursor.execute(
-                        "SELECT notified FROM premium_users WHERE user_id=?", (user_id,)
-                    )
+                    cursor.execute("SELECT notified FROM premium_users WHERE user_id=?", (user_id,))
                     row = cursor.fetchone()
                     if row and row[0] == 0:
                         days_left = (expire - now).days + 1
-                        cursor.execute(
-                            "UPDATE premium_users SET notified=1 WHERE user_id=?", (user_id,)
-                        )
+                        cursor.execute("UPDATE premium_users SET notified=1 WHERE user_id=?", (user_id,))
                         conn.commit()
                         try:
                             await bot.send_message(
@@ -388,11 +461,10 @@ async def premium_checker():
             logging.error(f"Premium checker xatosi: {e}")
 
 async def backup_scheduler():
-    """Har 24 soatda bir marta ma'lumotlar bazasini adminga fayl sifatida yuboradi."""
     while True:
         await asyncio.sleep(24 * 3600)
         try:
-            conn.commit()  # yozilmagan o'zgarishlar bo'lsa, avval diskka yozib qo'yish
+            conn.commit()
             backup_name = f"backup_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.db"
             await bot.send_document(
                 chat_id=ADMIN_ID,
@@ -404,7 +476,7 @@ async def backup_scheduler():
 
 @dp.message(F.text == "🗄 Zaxira olish", StateFilter("*"))
 async def manual_backup(message: types.Message, state: FSMContext):
-    if not is_bot_admin(message.from_user.id):
+    if not is_super_admin(message.from_user.id):
         return
     await state.clear()
     try:
@@ -440,13 +512,14 @@ async def start_cmd(message: types.Message):
             cursor.execute("SELECT 1 FROM users WHERE user_id=?", (ref_id,))
             if cursor.fetchone():
                 cursor.execute("UPDATE users SET referred_by=? WHERE user_id=?", (ref_id, message.from_user.id))
-                cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (REFERRAL_BONUS, ref_id))
+                bonus = get_referral_bonus()
+                cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (bonus, ref_id))
                 conn.commit()
                 try:
                     await bot.send_message(
                         ref_id,
                         f"🎉 Tabriklaymiz! Sizning havolangiz orqali yangi foydalanuvchi qo'shildi.\n"
-                        f"💰 Hisobingizga +{REFERRAL_BONUS:,} so'm qo'shildi."
+                        f"💰 Hisobingizga +{bonus:,} so'm qo'shildi."
                     )
                 except Exception:
                     pass
@@ -457,16 +530,7 @@ async def start_cmd(message: types.Message):
 
     unsub = await check_subscriptions(message.from_user.id)
     if unsub:
-        buttons = []
-        for ch_id, link, title in unsub:
-            real_link = await get_channel_link(ch_id, link)
-            if real_link:
-                buttons.append([InlineKeyboardButton(text=f"📢 {title}", url=real_link)])
-            else:
-                buttons.append([InlineKeyboardButton(text=f"📢 {title}", callback_data="noop")])
-        buttons.append([InlineKeyboardButton(text="✅ Tekshirish", callback_data="check_sub")])
-        buttons.append([InlineKeyboardButton(text="🌟 Premium tarifga obuna bo'lish", callback_data="req_premium")])
-        kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+        kb = await build_subscription_keyboard(unsub)
         await message.answer(
             "⚠️ Botdan foydalanish uchun quyidagi kanal(lar)ga obuna bo'ling:\n\n"
             "ℹ️ _Premium a'zolarga majburiy kanal obunasi talab qilinmaydi!_",
@@ -478,6 +542,16 @@ async def start_cmd(message: types.Message):
 @dp.callback_query(F.data == "noop")
 async def noop_cb(call: types.CallbackQuery):
     await call.answer("🔒 Bu maxfiy kanal. Admin orqali qo'shiling.", show_alert=True)
+
+@dp.callback_query(F.data.startswith("confirm_manual_"))
+async def confirm_manual_cb(call: types.CallbackQuery):
+    ch_id = call.data[len("confirm_manual_"):]
+    cursor.execute(
+        "INSERT OR REPLACE INTO manual_confirmations (user_id, channel_id, confirmed_at) VALUES (?, ?, ?)",
+        (call.from_user.id, ch_id, datetime.now().isoformat())
+    )
+    conn.commit()
+    await call.answer("✅ Belgilandi! Endi \"Tekshirish\" tugmasini bosing.", show_alert=True)
 
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_cb(call: types.CallbackQuery):
@@ -495,8 +569,6 @@ async def check_sub_cb(call: types.CallbackQuery):
 # --- RO'YXATLAR ---
 
 async def deliver_media_by_code(sendable, user_id: int, code: str):
-    """Kodga mos videoni yuboradi. `sendable` — .answer() va .answer_video()
-    metodlariga ega obyekt (Message yoki CallbackQuery.message)."""
     cursor.execute(
         "SELECT id, file_id, title, part, is_premium, category, views, likes, dislikes "
         "FROM media WHERE code=? ORDER BY part ASC",
@@ -633,7 +705,7 @@ async def close_list_cb(call: types.CallbackQuery):
 async def vote_cb(call: types.CallbackQuery):
     _, media_id_str, vote_str = call.data.split("_")
     media_id = int(media_id_str)
-    vote_value = int(vote_str)  # 1 = like, 0 = dislike
+    vote_value = int(vote_str)
     user_id = call.from_user.id
 
     cursor.execute("SELECT vote FROM media_votes WHERE user_id=? AND media_id=?", (user_id, media_id))
@@ -731,12 +803,50 @@ async def referral_info(message: types.Message):
 
     text = (
         "🎁 ✦ *Referal Dasturi* ✦\n\n"
-        f"👥 Har bir taklif qilingan do'stingiz uchun *{REFERRAL_BONUS:,} so'm* olasiz!\n\n"
+        f"👥 Har bir taklif qilingan do'stingiz uchun *{get_referral_bonus():,} so'm* olasiz!\n"
+        f"📅 Har kuni *Kunlik bonus* tugmasidan ham qo'shimcha *{get_daily_bonus_amount():,} so'm* olishingiz mumkin!\n\n"
         f"🔗 *Sizning havolangiz:*\n`{link}`\n\n"
         f"👤 Taklif qilinganlar: *{ref_count} kishi*\n"
         f"💰 Balansingiz: *{balance:,} so'm*"
     )
     await message.answer(text, parse_mode="Markdown")
+
+@dp.message(F.text == "📅 Kunlik bonus")
+async def claim_daily_bonus(message: types.Message):
+    user_id = message.from_user.id
+    now = datetime.now()
+    cursor.execute("SELECT last_daily_bonus, balance FROM users WHERE user_id=?", (user_id,))
+    row = cursor.fetchone()
+    last_str = row[0] if row else None
+    balance = (row[1] if row and row[1] else 0) if row else 0
+
+    if last_str:
+        last_time = datetime.fromisoformat(last_str)
+        elapsed = now - last_time
+        if elapsed < timedelta(hours=24):
+            remaining = timedelta(hours=24) - elapsed
+            hours = remaining.seconds // 3600
+            minutes = (remaining.seconds % 3600) // 60
+            await message.answer(
+                f"⏳ Kunlik bonusni allaqachon olgansiz!\n"
+                f"Keyingi bonusgacha: *{hours} soat {minutes} daqiqa* qoldi.",
+                parse_mode="Markdown"
+            )
+            return
+
+    bonus = get_daily_bonus_amount()
+    new_balance = balance + bonus
+    cursor.execute(
+        "UPDATE users SET balance=?, last_daily_bonus=? WHERE user_id=?",
+        (new_balance, now.isoformat(), user_id)
+    )
+    conn.commit()
+    await message.answer(
+        f"🎉 Kunlik bonusingiz: *+{bonus:,} so'm*!\n"
+        f"💰 Yangi balansingiz: *{new_balance:,} so'm*\n\n"
+        f"Ertaga yana qaytib keling! 📅",
+        parse_mode="Markdown"
+    )
 
 @dp.callback_query(F.data == "req_premium")
 async def req_premium_cb(call: types.CallbackQuery, state: FSMContext):
@@ -835,13 +945,13 @@ async def admin_panel(message: types.Message, state: FSMContext):
     if not is_bot_admin(message.from_user.id):
         return
     await state.clear()
-    await message.answer("👨‍💻 Admin panelga xush kelibsiz!", reply_markup=admin_menu())
+    await message.answer("👨‍💻 Admin panelga xush kelibsiz!", reply_markup=admin_menu(message.from_user.id))
 
 @dp.message(Command("bekor"), StateFilter("*"))
 async def cancel_cmd(message: types.Message, state: FSMContext):
     await state.clear()
     is_admin_user = is_bot_admin(message.from_user.id)
-    menu = admin_menu() if is_admin_user else main_menu(message.from_user.id)
+    menu = admin_menu(message.from_user.id) if is_admin_user else main_menu(message.from_user.id)
     await message.answer("❌ Amal bekor qilindi.", reply_markup=menu)
 
 @dp.message(F.text == "🏠 Bosh menyu", StateFilter("*"))
@@ -891,7 +1001,7 @@ async def process_premium_action(message: types.Message, state: FSMContext):
             await message.answer(
                 f"✅ Foydalanuvchi `{target_id}` ga {PREMIUM_DAYS} kunlik Premium berildi.\n"
                 f"📅 Tugash sanasi: *{expire_str}*",
-                reply_markup=admin_menu(), parse_mode="Markdown"
+                reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
             )
             try:
                 await bot.send_message(
@@ -908,7 +1018,7 @@ async def process_premium_action(message: types.Message, state: FSMContext):
                 remove_premium(target_id)
                 await message.answer(
                     f"✅ Foydalanuvchi `{target_id}` ning Premium obunasi bekor qilindi.",
-                    reply_markup=admin_menu(), parse_mode="Markdown"
+                    reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
                 )
                 try:
                     await bot.send_message(
@@ -920,10 +1030,10 @@ async def process_premium_action(message: types.Message, state: FSMContext):
             else:
                 await message.answer(
                     f"⚠️ Foydalanuvchi `{target_id}` Premium a'zo emas.",
-                    reply_markup=admin_menu(), parse_mode="Markdown"
+                    reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
                 )
     except ValueError:
-        await message.answer("❌ Noto'g'ri ID. Faqat raqam kiriting.", reply_markup=admin_menu())
+        await message.answer("❌ Noto'g'ri ID. Faqat raqam kiriting.", reply_markup=admin_menu(message.from_user.id))
     await state.clear()
 
 # --- PREMIUM RO'YXATI (ADMIN) ---
@@ -961,28 +1071,19 @@ async def show_stats(message: types.Message, state: FSMContext):
 
     cursor.execute("SELECT COUNT(*) FROM users")
     total_users = cursor.fetchone()[0]
-
     cursor.execute("SELECT COUNT(*) FROM premium_users")
     total_premium = cursor.fetchone()[0]
-
     cursor.execute("SELECT COUNT(DISTINCT code) FROM media WHERE category='kino'")
     kino_count = cursor.fetchone()[0]
-
     cursor.execute("SELECT COUNT(DISTINCT code) FROM media WHERE category='serial'")
     serial_count = cursor.fetchone()[0]
-
     cursor.execute("SELECT COUNT(DISTINCT code) FROM media WHERE category='anime'")
     anime_count = cursor.fetchone()[0]
-
     cursor.execute("SELECT COUNT(*) FROM channels")
     channels_count = cursor.fetchone()[0]
-
     cursor.execute("SELECT COALESCE(SUM(views), 0) FROM media")
     total_views = cursor.fetchone()[0]
-
-    cursor.execute(
-        "SELECT title, views FROM media WHERE views > 0 ORDER BY views DESC LIMIT 5"
-    )
+    cursor.execute("SELECT title, views FROM media WHERE views > 0 ORDER BY views DESC LIMIT 5")
     top_media = cursor.fetchall()
 
     text = (
@@ -999,12 +1100,11 @@ async def show_stats(message: types.Message, state: FSMContext):
         text += "\n🔥 *Eng ko'p ko'rilganlar:*\n"
         for title, views in top_media:
             text += f"• {title} — 👁 {views:,}\n"
-
     await message.answer(text, parse_mode="Markdown")
 
 @dp.message(F.text == "💰 Premium narxini o'zgartirish", StateFilter("*"))
 async def start_price_change(message: types.Message, state: FSMContext):
-    if not is_bot_admin(message.from_user.id):
+    if not is_super_admin(message.from_user.id):
         return
     await state.set_state(AdminPriceChange.waiting_for_price)
     await message.answer(
@@ -1024,14 +1124,64 @@ async def finish_price_change(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer(
         f"✅ Premium narxi *{formatted} so'm* qilib o'zgartirildi.",
-        reply_markup=admin_menu(), parse_mode="Markdown"
+        reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
     )
 
-# --- KARTA RAQAMINI O'ZGARTIRISH (ADMIN) ---
+# --- REFERAL VA KUNLIK BONUSNI O'ZGARTIRISH ---
+
+@dp.message(F.text == "🎁 Referal bonusini o'zgartirish", StateFilter("*"))
+async def start_referral_bonus_change(message: types.Message, state: FSMContext):
+    if not is_super_admin(message.from_user.id):
+        return
+    await state.set_state(AdminBonusChange.waiting_for_referral_bonus)
+    await message.answer(
+        f"🎁 Hozirgi referal bonusi: *{get_referral_bonus():,} so'm*\n\n"
+        "Yangi miqdorni kiriting (masalan: 1000):",
+        parse_mode="Markdown"
+    )
+
+@dp.message(AdminBonusChange.waiting_for_referral_bonus)
+async def finish_referral_bonus_change(message: types.Message, state: FSMContext):
+    new_amount = message.text.strip().replace(" ", "")
+    if not new_amount.isdigit():
+        await message.answer("❌ Iltimos faqat raqam kiriting (masalan: 1000).")
+        return
+    set_referral_bonus(int(new_amount))
+    await state.clear()
+    await message.answer(
+        f"✅ Referal bonusi *{int(new_amount):,} so'm* qilib o'zgartirildi.",
+        reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
+    )
+
+@dp.message(F.text == "📅 Kunlik bonusni o'zgartirish", StateFilter("*"))
+async def start_daily_bonus_change(message: types.Message, state: FSMContext):
+    if not is_super_admin(message.from_user.id):
+        return
+    await state.set_state(AdminBonusChange.waiting_for_daily_bonus)
+    await message.answer(
+        f"📅 Hozirgi kunlik bonus: *{get_daily_bonus_amount():,} so'm*\n\n"
+        "Yangi miqdorni kiriting (masalan: 300):",
+        parse_mode="Markdown"
+    )
+
+@dp.message(AdminBonusChange.waiting_for_daily_bonus)
+async def finish_daily_bonus_change(message: types.Message, state: FSMContext):
+    new_amount = message.text.strip().replace(" ", "")
+    if not new_amount.isdigit():
+        await message.answer("❌ Iltimos faqat raqam kiriting (masalan: 300).")
+        return
+    set_daily_bonus_amount(int(new_amount))
+    await state.clear()
+    await message.answer(
+        f"✅ Kunlik bonus *{int(new_amount):,} so'm* qilib o'zgartirildi.",
+        reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
+    )
+
+# --- KARTA RAQAMINI O'ZGARTIRISH ---
 
 @dp.message(F.text == "💳 Karta raqamini o'zgartirish", StateFilter("*"))
 async def start_card_change(message: types.Message, state: FSMContext):
-    if not is_bot_admin(message.from_user.id):
+    if not is_super_admin(message.from_user.id):
         return
     await state.clear()
     card_number, card_holder = get_card_info()
@@ -1062,14 +1212,14 @@ async def process_card_holder(message: types.Message, state: FSMContext):
         f"💳 `{card_number}`\n"
         f"👤 {card_holder}",
         parse_mode="Markdown",
-        reply_markup=admin_menu()
+        reply_markup=admin_menu(message.from_user.id)
     )
 
-# --- ADMINLARNI BOSHQARISH (FAQAT ASOSIY ADMIN) ---
+# --- ADMINLARNI BOSHQARISH ---
 
 @dp.message(F.text == "👨‍💼 Adminlar", StateFilter("*"))
 async def admins_panel(message: types.Message, state: FSMContext):
-    if not is_bot_admin(message.from_user.id):
+    if not is_super_admin(message.from_user.id):
         return
     await state.clear()
     admins = get_admins_list()
@@ -1118,7 +1268,7 @@ async def process_add_admin(message: types.Message, state: FSMContext):
         uname = ""
     add_admin(new_id, uname)
     await state.clear()
-    await message.answer(f"✅ `{new_id}` endi admin!", parse_mode="Markdown", reply_markup=admin_menu())
+    await message.answer(f"✅ `{new_id}` endi admin!", parse_mode="Markdown", reply_markup=admin_menu(message.from_user.id))
     try:
         await bot.send_message(new_id, "🎉 Sizga bot admin huquqi berildi! /admin buyrug'ini yuboring.")
     except Exception:
@@ -1157,7 +1307,7 @@ async def process_remove_admin(call: types.CallbackQuery):
     except Exception:
         pass
 
-# --- BARCHAGA XABAR YUBORISH (BROADCAST) ---
+# --- BARCHAGA XABAR YUBORISH ---
 
 @dp.message(F.text == "📣 Xabar yuborish", StateFilter("*"))
 async def start_broadcast(message: types.Message, state: FSMContext):
@@ -1174,13 +1324,12 @@ async def start_broadcast(message: types.Message, state: FSMContext):
 async def finish_broadcast(message: types.Message, state: FSMContext):
     if message.text and message.text.strip() == "/cancel":
         await state.clear()
-        await message.answer("❌ Bekor qilindi.", reply_markup=admin_menu())
+        await message.answer("❌ Bekor qilindi.", reply_markup=admin_menu(message.from_user.id))
         return
 
     await state.clear()
     cursor.execute("SELECT user_id FROM users")
     all_user_ids = [row[0] for row in cursor.fetchall()]
-
     await message.answer(f"⏳ {len(all_user_ids)} ta foydalanuvchiga yuborilmoqda...")
 
     success, failed = 0, 0
@@ -1190,13 +1339,13 @@ async def finish_broadcast(message: types.Message, state: FSMContext):
             success += 1
         except Exception:
             failed += 1
-        await asyncio.sleep(0.05)  # Telegram limitiga tegib ketmaslik uchun
+        await asyncio.sleep(0.05)
 
     await message.answer(
         f"✅ Xabar yuborildi!\n\n"
         f"✅ Yetib bordi: {success} ta\n"
         f"❌ Yetib bormadi: {failed} ta",
-        reply_markup=admin_menu()
+        reply_markup=admin_menu(message.from_user.id)
     )
 
 # --- MEDIA QO'SHISH ---
@@ -1308,7 +1457,7 @@ async def process_video_upload(message: types.Message, state: FSMContext):
             f"{cat_icon} *{data['title']}*\n"
             f"🔑 Kod: `{data['code']}`\n"
             f"📌 Turi: {status_str}",
-            reply_markup=admin_menu(), parse_mode="Markdown"
+            reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
         )
         await state.clear()
 
@@ -1345,97 +1494,285 @@ async def delete_media_finish(message: types.Message, state: FSMContext):
     conn.commit()
     await message.answer(
         f"✅ *{row[0]}* (kod: `{code}`) o'chirildi.",
-        reply_markup=admin_menu(), parse_mode="Markdown"
+        reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
     )
     await state.clear()
 
-# --- KANAL QO'SHISH ---
+# ============================================================
+# KANAL QO'SHISH — YANGILANGAN (BOT TARZNI O'ZI ANIQLAYDI)
+# ============================================================
+#
+# Admin uchun IKKI XILDAGI tugma:
+#   1. 📢 Telegram (kanal / guruh / bot)
+#      — Admin username yoki ID beradi.
+#      — Bot get_chat() orqali tekshiradi:
+#          * channel yoki supergroup/group → 'telegram' sifatida saqlaydi,
+#            obunani API orqali tekshiradi.
+#          * private (bot yoki foydalanuvchi) → 'bot' sifatida saqlaydi,
+#            foydalanuvchi o'zi "✅ Bosdim" tugmasini bosib tasdiqlaydi.
+#   2. 📸 Instagram (yoki boshqa tashqi havola)
+#      — 'instagram' turi sifatida saqlaydi, foydalanuvchi o'zi tasdiqlaydi.
+# ============================================================
 
 @dp.message(F.text == "📢 Kanal qo'shish", StateFilter("*"))
 async def add_channel_start(message: types.Message, state: FSMContext):
     if not is_bot_admin(message.from_user.id):
         return
     await state.clear()
-    await state.set_state(AdminChannel.waiting_for_id)
+    await state.set_state(AdminChannel.waiting_for_type)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📢 Telegram (kanal / guruh / bot)",
+            callback_data="chtype_telegram_auto"
+        )],
+        [InlineKeyboardButton(
+            text="📸 Instagram (yoki boshqa tashqi havola)",
+            callback_data="chtype_instagram"
+        )]
+    ])
     await message.answer(
-        "📢 *Yangi kanal qo'shish*\n\n"
-        "1️⃣ Kanalning *ID* raqamini yuboring.\n"
-        "Masalan: `-1001234567890`\n\n"
-        "💡 ID'ni bilmasangiz, kanalga istalgan xabarni forward qiling — "
-        "@userinfobot shu ID'ni ko'rsatib beradi.\n\n"
-        "❗️ Botni kanalga *admin* qilib qo'shishni unutmang.",
+        "📢 *Yangi majburiy obuna qo'shish*\n\n"
+        "Qanday turdagi obuna qo'shmoqchisiz?",
+        parse_mode="Markdown",
+        reply_markup=kb
+    )
+
+# --- 1-XILD: Telegram kanal / guruh / bot ---
+
+@dp.callback_query(F.data == "chtype_telegram_auto", AdminChannel.waiting_for_type)
+async def add_channel_type_telegram_auto(call: types.CallbackQuery, state: FSMContext):
+    await state.update_data(ch_type="auto")
+    await state.set_state(AdminChannel.waiting_for_id)
+    await call.message.answer(
+        "📢 *Telegram kanal, guruh yoki bot qo'shish*\n\n"
+        "Kanal/guruh/bot *username* yoki *raqamli ID* sini yuboring:\n\n"
+        "📌 Misollar:\n"
+        "• `@mychannel` — kanal yoki guruh username\n"
+        "• `@mybot` — bot username\n"
+        "• `-1001234567890` — raqamli ID\n\n"
+        "💡 Bot avtomatik ravishda kanal, guruh yoki bot ekanligini aniqlab oladi.\n\n"
+        "❗️ Telegram kanal/guruh uchun botni shu kanalga *admin* qilib qo'shishni unutmang.",
         parse_mode="Markdown"
     )
+    await call.answer()
 
 @dp.message(AdminChannel.waiting_for_id)
 async def add_channel_get_id(message: types.Message, state: FSMContext):
-    ch_id = message.text.strip()
-    if not ch_id.lstrip("-").isdigit():
-        await message.answer("❌ ID faqat raqamlardan iborat bo'lishi kerak. Masalan: `-1001234567890`", parse_mode="Markdown")
-        return
-    await state.update_data(ch_id=ch_id)
-    await state.set_state(AdminChannel.waiting_for_username)
-    await message.answer(
-        "2️⃣ Endi kanal *username*'ini yuboring.\n"
-        "Masalan: `@mychannel`\n\n"
-        "Agar kanalda username bo'lmasa (maxfiy kanal), `yo'q` deb yozing.",
-        parse_mode="Markdown"
-    )
-
-@dp.message(AdminChannel.waiting_for_username)
-async def add_channel_get_username(message: types.Message, state: FSMContext):
+    """Bot get_chat() orqali chat turini aniqlab, mos ko'rinishda saqlaydi."""
     raw = message.text.strip()
-    username = None if raw.lower() in ("yo'q", "yoq", "-", "yo`q") else raw
-    if username and not username.startswith("@"):
-        username = "@" + username
-    await state.update_data(username=username)
-    await state.set_state(AdminChannel.waiting_for_link)
-    await message.answer(
-        "3️⃣ Endi kanalga *qo'shilish havolasi (link)*ni yuboring.\n"
-        "Masalan: `https://t.me/mychannel` yoki `https://t.me/+abcXYZ`\n\n"
-        "Agar username orqali link avtomatik yasalishini xohlasangiz, `yo'q` deb yozing.",
-        parse_mode="Markdown"
-    )
+    data = await state.get_data()
+
+    # Input: raqamli ID yoki username
+    if raw.lstrip("-").isdigit():
+        chat_id = int(raw)
+        username_input = None
+    else:
+        username_input = raw if raw.startswith("@") else "@" + raw
+        chat_id = username_input
+
+    try:
+        chat = await bot.get_chat(chat_id)
+    except Exception as e:
+        logging.error(f"get_chat({chat_id}) xato: {e}")
+        await message.answer(
+            "❌ Bot bu chat/username/ID'ni topa olmadi.\n\n"
+            "Tekshiring:\n"
+            "1️⃣ Username to'g'ri yozilganmi (masalan `@mychannel`)\n"
+            "2️⃣ Kanal/guruh uchun bot shu chatga admin qilib qo'shilganmi\n\n"
+            "Qaytadan yuboring yoki /bekor deb yozing.",
+            parse_mode="Markdown"
+        )
+        return
+
+    ch_type_detected = chat.type  # 'channel', 'group', 'supergroup', 'private'
+
+    if ch_type_detected in ("channel", "group", "supergroup"):
+        # --- Telegram kanal yoki guruh ---
+        title = chat.title or str(chat.id)
+        uname = f"@{chat.username}" if chat.username else None
+
+        await state.update_data(
+            ch_id=str(chat.id),
+            ch_type="telegram",
+            detected_title=title,
+            detected_username=uname
+        )
+        await state.set_state(AdminChannel.waiting_for_link)
+
+        type_label = {
+            "channel": "📢 Kanal",
+            "group": "👥 Guruh",
+            "supergroup": "👥 Guruh (supergroup)"
+        }.get(ch_type_detected, "Chat")
+        uname_str = uname if uname else "_(username yo'q)_"
+
+        await message.answer(
+            f"✅ *Aniqlandi!*\n\n"
+            f"🏷 Nomi: *{title}*\n"
+            f"📌 Turi: {type_label}\n"
+            f"👤 Username: {uname_str}\n\n"
+            f"Endi qo'shilish havolasini yuboring.\n"
+            f"_(Username bo'lsa `yo'q` deb yozing — havola avtomatik yasaladi)_",
+            parse_mode="Markdown"
+        )
+
+        # Bot shu kanalda admin ekanligini tekshiramiz
+        try:
+            me_member = await bot.get_chat_member(chat.id, bot.id)
+            if me_member.status not in ("administrator", "creator"):
+                await message.answer(
+                    "⚠️ *DIQQAT:* Bot bu kanalda hali *administrator* emas!\n"
+                    "Bot admin qilinmaguncha foydalanuvchilar obunasi to'g'ri tekshirilmaydi.\n"
+                    "Iltimos, kanal sozlamalaridan botni admin qiling.",
+                    parse_mode="Markdown"
+                )
+        except Exception as e:
+            logging.warning(f"Bot admin holatini tekshirib bo'lmadi ({chat.id}): {e}")
+
+    else:
+        # --- Telegram bot yoki foydalanuvchi (type == 'private') ---
+        uname = chat.username or (username_input.lstrip("@") if username_input else None)
+        title = getattr(chat, "full_name", None) or uname or str(chat.id)
+        link = f"https://t.me/{uname}" if uname else ""
+        ch_id = f"bot_{uname or int(datetime.now().timestamp())}"
+
+        try:
+            cursor.execute(
+                "INSERT OR IGNORE INTO channels (channel_id, title, link, type) VALUES (?, ?, ?, 'bot')",
+                (ch_id, title, link)
+            )
+            conn.commit()
+        except Exception as e:
+            logging.error(f"Bot kanalini bazaga yozishda xato: {e}")
+            await message.answer("❌ Xatolik yuz berdi. Qaytadan urinib ko'ring.")
+            await state.clear()
+            return
+
+        await state.clear()
+        await message.answer(
+            f"✅ *Telegram bot qo'shildi!*\n\n"
+            f"🤖 Nomi: *{title}*\n"
+            f"🔗 Havola: {link if link else '_(yo\'q)_'}\n\n"
+            f"ℹ️ Foydalanuvchilar botga o'tib, keyin \"✅ Bosdim\" tugmasini bosib tasdiqlaydi.",
+            parse_mode="Markdown",
+            reply_markup=admin_menu(message.from_user.id)
+        )
 
 @dp.message(AdminChannel.waiting_for_link)
 async def add_channel_finish(message: types.Message, state: FSMContext):
+    """Telegram kanal/guruh uchun qo'shilish havolasini saqlaydi."""
     data = await state.get_data()
     ch_id = data["ch_id"]
-    username = data.get("username")
+    detected_username = data.get("detected_username")
+    title = data.get("detected_title", "Kanal")
     raw_link = message.text.strip()
 
-    if raw_link.lower() in ("yo'q", "yoq", "-", "yo`q"):
-        link = f"https://t.me/{username.lstrip('@')}" if username else ""
+    if raw_link.lower() in ("yo'q", "yoq", "-", "yo`q", "yoʻq"):
+        link = f"https://t.me/{detected_username.lstrip('@')}" if detected_username else ""
     else:
         link = raw_link
 
-    # Bot orqali kanal nomini olishga urinib ko'rish
-    try:
-        chat = await bot.get_chat(int(ch_id))
-        title = chat.title or (username or str(ch_id))
-    except Exception:
-        title = username or str(ch_id)
+    # Agar hech qanday link yo'q bo'lsa — invite link yaratib ko'ramiz
+    if not link:
+        try:
+            invite = await bot.create_chat_invite_link(int(ch_id))
+            link = invite.invite_link
+        except Exception as e:
+            logging.error(f"Invite link yaratib bo'lmadi ({ch_id}): {e}")
+            await message.answer(
+                "⚠️ Bot avtomatik qo'shilish havolasini yarata olmadi.\n"
+                "Iltimos, kanaldan *qo'lda* invite link olib yuboring\n"
+                "(masalan `https://t.me/+abcXYZ`).",
+                parse_mode="Markdown"
+            )
+            return  # Holatda qolamiz — admin linkni qayta yuborsin
 
     try:
         cursor.execute(
-            "INSERT INTO channels (channel_id, title, link) VALUES (?, ?, ?)",
+            "INSERT INTO channels (channel_id, title, link, type) VALUES (?, ?, ?, 'telegram')",
             (ch_id, title, link)
         )
         conn.commit()
-        display_link = link if link else "_(yo'q)_"
-        display_username = username if username else "_(yo'q)_"
-        await message.answer(
-            f"✅ Kanal qo'shildi!\n\n"
-            f"📢 *{title}*\n"
-            f"🆔 `{ch_id}`\n"
-            f"👤 {display_username}\n"
-            f"🔗 {display_link}",
-            parse_mode="Markdown",
-            reply_markup=admin_menu()
-        )
-    except Exception:
-        await message.answer("❌ Xatolik yuz berdi. Qaytadan urinib ko'ring.", reply_markup=admin_menu())
+    except Exception as e:
+        logging.error(f"Kanalni bazaga yozishda xato ({ch_id}): {e}")
+        await message.answer("❌ Xatolik yuz berdi. Qaytadan urinib ko'ring.", reply_markup=admin_menu(message.from_user.id))
+        await state.clear()
+        return
+
     await state.clear()
+    await message.answer(
+        f"✅ *Kanal/guruh qo'shildi!*\n\n"
+        f"📢 Nomi: *{title}*\n"
+        f"🆔 ID: `{ch_id}`\n"
+        f"🔗 Havola: {link}",
+        parse_mode="Markdown",
+        reply_markup=admin_menu(message.from_user.id)
+    )
+
+# --- 2-XILD: Instagram yoki boshqa tashqi havola ---
+
+@dp.callback_query(F.data == "chtype_instagram", AdminChannel.waiting_for_type)
+async def add_channel_type_instagram(call: types.CallbackQuery, state: FSMContext):
+    await state.update_data(ch_type="instagram")
+    await state.set_state(AdminChannel.waiting_for_manual_title)
+    await call.message.answer(
+        "📸 *Instagram yoki boshqa tashqi havola qo'shish*\n\n"
+        "1️⃣ Bu havola uchun nom kiriting:\n"
+        "Masalan: `Instagram sahifamiz` yoki `TikTok kanalimiz`",
+        parse_mode="Markdown"
+    )
+    await call.answer()
+
+@dp.message(AdminChannel.waiting_for_manual_title)
+async def add_channel_manual_title(message: types.Message, state: FSMContext):
+    await state.update_data(manual_title=message.text.strip())
+    await state.set_state(AdminChannel.waiting_for_manual_link)
+    await message.answer(
+        "2️⃣ Havolani (link) yuboring:\n"
+        "Masalan: `https://instagram.com/mening_sahifam`\n\n"
+        "ℹ️ *Eslatma:* Instagram/tashqi havolarga a'zolikni Telegram orqali tekshirib bo'lmaydi.\n"
+        "Foydalanuvchi havolani ochib, keyin \"✅ Bosdim\" tugmasini bosadi.",
+        parse_mode="Markdown"
+    )
+
+@dp.message(AdminChannel.waiting_for_manual_link)
+async def add_channel_manual_finish(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    title = data.get("manual_title", "Havola")
+    link = message.text.strip()
+    ch_type = data.get("ch_type", "instagram")
+
+    if not (link.startswith("http://") or link.startswith("https://")):
+        await message.answer(
+            "❌ Iltimos to'liq havola yuboring:\n"
+            "Masalan: `https://instagram.com/...`",
+            parse_mode="Markdown"
+        )
+        return
+
+    ch_id = f"{ch_type}_{int(datetime.now().timestamp())}"
+    try:
+        cursor.execute(
+            "INSERT INTO channels (channel_id, title, link, type) VALUES (?, ?, ?, ?)",
+            (ch_id, title, link, ch_type)
+        )
+        conn.commit()
+    except Exception as e:
+        logging.error(f"Havola bazaga yozishda xato: {e}")
+        await message.answer("❌ Xatolik yuz berdi. Qaytadan urinib ko'ring.")
+        await state.clear()
+        return
+
+    icon = "📸" if ch_type == "instagram" else "🔗"
+    await state.clear()
+    await message.answer(
+        f"✅ *Havola qo'shildi!*\n\n"
+        f"{icon} Nomi: *{title}*\n"
+        f"🔗 {link}\n\n"
+        f"ℹ️ Foydalanuvchilar havolani ochib, \"✅ Bosdim\" tugmasini bosib tasdiqlaydi.",
+        parse_mode="Markdown",
+        reply_markup=admin_menu(message.from_user.id)
+    )
 
 # --- KANAL O'CHIRISH ---
 
@@ -1444,14 +1781,19 @@ async def list_del_channels(message: types.Message, state: FSMContext):
     await state.clear()
     if not is_bot_admin(message.from_user.id):
         return
-    cursor.execute("SELECT id, title, channel_id FROM channels")
+    cursor.execute("SELECT id, title, channel_id, type FROM channels")
     channels = cursor.fetchall()
     if not channels:
         await message.answer("Kanallar mavjud emas.")
         return
+
+    type_icons = {"telegram": "📢", "bot": "🤖", "instagram": "📸", "manual": "🔗"}
     buttons = [
-        [InlineKeyboardButton(text=f"❌ {title} ({ch_id})", callback_data=f"del_ch_{cid}")]
-        for cid, title, ch_id in channels
+        [InlineKeyboardButton(
+            text=f"❌ {type_icons.get(ch_type, '🔗')} {title}",
+            callback_data=f"del_ch_{cid}"
+        )]
+        for cid, title, ch_id, ch_type in channels
     ]
     await message.answer(
         "O'chirmoqchi bo'lgan kanalingizni tanlang:",
@@ -1463,9 +1805,11 @@ async def delete_channel_cb(call: types.CallbackQuery):
     if not is_bot_admin(call.from_user.id):
         return
     ch_db_id = call.data.split("_")[2]
-    cursor.execute("SELECT title FROM channels WHERE id=?", (ch_db_id,))
+    cursor.execute("SELECT title, channel_id FROM channels WHERE id=?", (ch_db_id,))
     row = cursor.fetchone()
     cursor.execute("DELETE FROM channels WHERE id=?", (ch_db_id,))
+    if row:
+        cursor.execute("DELETE FROM manual_confirmations WHERE channel_id=?", (row[1],))
     conn.commit()
     name = row[0] if row else "Kanal"
     await call.message.edit_text(f"✅ *{name}* o'chirildi.", parse_mode="Markdown")
@@ -1476,17 +1820,36 @@ async def delete_channel_cb(call: types.CallbackQuery):
 async def list_channels(message: types.Message):
     if not is_bot_admin(message.from_user.id):
         return
-    cursor.execute("SELECT channel_id, title, link FROM channels")
+    cursor.execute("SELECT channel_id, title, link, type FROM channels")
     channels = cursor.fetchall()
     if not channels:
         await message.answer("Hozircha kanallar yo'q.")
         return
-    text = "📋 *Majburiy obuna kanallari:*\n\n"
-    for ch_id, title, link in channels:
-        text += f"📢 {title} — {ch_id}\n🔗 {link}\n\n"
+
+    text = "📋 *Majburiy obuna ro'yxati:*\n\n"
+    for ch_id, title, link, ch_type in channels:
+        if ch_type == "instagram":
+            text += f"📸 *{title}* _(Instagram/tashqi — o'z-o'zini tasdiqlash)_\n🔗 {link}\n\n"
+        elif ch_type == "bot":
+            text += f"🤖 *{title}* _(Telegram bot — o'z-o'zini tasdiqlash)_\n🔗 {link}\n\n"
+        elif ch_type == "manual":
+            text += f"🔗 *{title}* _(eski tizim — o'z-o'zini tasdiqlash)_\n{link}\n\n"
+        else:
+            # Telegram kanal/guruh — API orqali tekshiriladi
+            status_icon = "✅"
+            try:
+                chat_id = int(ch_id) if str(ch_id).lstrip("-").isdigit() else ch_id
+                me_member = await bot.get_chat_member(chat_id, bot.id)
+                if me_member.status not in ("administrator", "creator"):
+                    status_icon = "⚠️ _(bot admin emas!)_"
+            except Exception as e:
+                logging.error(f"'{title}' ({ch_id}) kanalida bot holatini tekshirib bo'lmadi: {e}")
+                status_icon = "❌ _(bot topa olmadi!)_"
+            text += f"📢 *{title}* {status_icon}\n🆔 `{ch_id}`\n🔗 {link}\n\n"
+
     await message.answer(text, parse_mode="Markdown")
 
-# --- MAIN ---
+# --- COMMANDS ---
 
 @dp.message(Command("kino"))
 async def cmd_kino(message: types.Message):
@@ -1509,7 +1872,6 @@ async def cmd_premium(message: types.Message):
     await premium_info(message)
 
 async def set_commands():
-    # Barcha foydalanuvchilar uchun ko'rinadigan buyruqlar (/admin yo'q)
     user_commands = [
         types.BotCommand(command="start",   description="🏠 Botni boshlash / Bosh menyu"),
         types.BotCommand(command="kino",    description="🎬 Kinolar ro'yxati"),
@@ -1518,7 +1880,6 @@ async def set_commands():
         types.BotCommand(command="search",  description="🔍 Kod orqali qidirish"),
         types.BotCommand(command="premium", description="🌟 Premium bo'lim"),
     ]
-    # Admin uchun qo'shimcha buyruqlar
     admin_commands = user_commands + [
         types.BotCommand(command="admin",   description="👨‍💻 Admin panel"),
     ]
@@ -1529,9 +1890,6 @@ async def set_commands():
     )
 
 async def run_bot():
-    """Botni ishga tushiradi. Agar polling to'xtab qolsa (masalan internet
-    uzilishi, Telegram serveridagi vaqtinchalik nosozlik), 5 soniyadan keyin
-    avtomatik qayta urinadi — jarayon o'zi hech qachon to'liq o'lmaydi."""
     global BOT_USERNAME
     try:
         me = await bot.get_me()
@@ -1549,9 +1907,7 @@ async def run_bot():
     except Exception as e:
         logging.error(f"Bot ma'lumotlarini o'rnatishda xato: {e}")
 
-    # Fon vazifa — premium muddatlarini tekshirish
     asyncio.create_task(premium_checker())
-    # Fon vazifa — bazani avtomatik zaxiralash (har 24 soatda)
     asyncio.create_task(backup_scheduler())
 
     while True:
@@ -1559,7 +1915,7 @@ async def run_bot():
             logging.info("Bot ishga tushmoqda (polling)...")
             await dp.start_polling(bot)
         except Exception as e:
-            logging.error(f"Polling to'xtadi, xato: {e}. 5 soniyadan keyin qayta urinaladi...")
+            logging.error(f"Polling to'xtadi: {e}. 5 soniyadan keyin qayta urinaladi...")
             await asyncio.sleep(5)
 
 if __name__ == "__main__":
