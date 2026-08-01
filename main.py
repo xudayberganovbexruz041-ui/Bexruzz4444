@@ -889,7 +889,7 @@ async def ask_code(message: types.Message, state: FSMContext):
 @dp.message(CodeSearch.waiting_for_code)
 async def search_by_code(message: types.Message, state: FSMContext):
     code = message.text.strip()
-�    await deliver_media_by_code(message, message.from_user.id, code)
+   await deliver_media_by_code(message, message.from_user.id, code)
     await state.clear()
 
 # --- PREMIUM BO'LIMI ---
