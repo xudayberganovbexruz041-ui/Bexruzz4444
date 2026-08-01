@@ -20,9 +20,9 @@ logging.basicConfig(
     datefmt="%H:%M:%S"
 )
 
-BOT_TOKEN = "8949593107:AAEMV1fosaGKiNkyiaEoFkTUuCogBKbtGqA"
-ADMIN_ID = 7825563654
-ADMIN_USERNAME = "Bexr7zz"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 PREMIUM_DAYS = 30
 NOTIFY_BEFORE_DAYS = 3
 PAGE_SIZE = 10
@@ -679,7 +679,7 @@ async def deliver_media_by_code(sendable, user_id: int, code: str):
     is_prem_content = results[0]["is_premium"]
     if is_prem_content and not await is_premium_user(user_id):
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🌟 Premium olish", callback_data="req_premium")],
+            [InlineKeyboardButton(text="?? Premium olish", callback_data="req_premium")],
             [InlineKeyboardButton(text="👨‍💻 Admin bilan bog'lanish", url=f"https://t.me/{ADMIN_USERNAME}")]
         ])
         await sendable.answer(
@@ -889,7 +889,7 @@ async def ask_code(message: types.Message, state: FSMContext):
 @dp.message(CodeSearch.waiting_for_code)
 async def search_by_code(message: types.Message, state: FSMContext):
     code = message.text.strip()
-   await deliver_media_by_code(message, message.from_user.id, code)
+    await deliver_media_by_code(message, message.from_user.id, code)
     await state.clear()
 
 # --- PREMIUM BO'LIMI ---
@@ -1093,7 +1093,7 @@ async def pay_balance_cb(call: types.CallbackQuery, state: FSMContext):
             f"💰 Kerak: *{price:,} so'm*\n"
             f"➕ Yetishmayapti: *{missing:,} so'm*\n\n"
             f"🎁 *Referal dasturi* va *Kunlik bonus* orqali to'plashingiz yoki "
-    �        f"💳 karta orqali to'lashingiz mumkin.",
+            f"💳 karta orqali to'lashingiz mumkin.",
             parse_mode="Markdown"
         )
         await call.answer()
@@ -1293,7 +1293,7 @@ async def process_premium_action(message: types.Message, state: FSMContext):
                     reply_markup=admin_menu(message.from_user.id), parse_mode="Markdown"
                 )
     except ValueError:
-        await message.answer("❌ Noto'g�'ri ID. Faqat raqam kiriting.", reply_markup=admin_menu(message.from_user.id))
+        await message.answer("❌ Noto'g'ri ID. Faqat raqam kiriting.", reply_markup=admin_menu(message.from_user.id))
     await state.clear()
 
 # --- PREMIUM RO'YXATI (ADMIN) ---
@@ -1494,7 +1494,7 @@ async def admins_panel(message: types.Message, state: FSMContext):
         return
     await state.clear()
     admins = await get_admins_list()
-    text = "👨‍💼 *Adminlar ro'yxati:*�\n\n"
+    text = "👨‍💼 *Adminlar ro'yxati:*\n\n"
     text += f"👑 Asosiy admin: `{ADMIN_ID}`\n\n"
     if admins:
         for row in admins:
@@ -1694,7 +1694,7 @@ async def process_manual_code(message: types.Message, state: FSMContext):
         resize_keyboard=True
     )
     await state.set_state(MediaUpload.is_premium)
-    awai�t message.answer(f"Kod: *{code}*\n\nKino turini tanlang:", reply_markup=kb, parse_mode="Markdown")
+    await message.answer(f"Kod: *{code}*\n\nKino turini tanlang:", reply_markup=kb, parse_mode="Markdown")
 
 @dp.message(MediaUpload.is_premium)
 async def process_is_premium(message: types.Message, state: FSMContext):
@@ -1885,7 +1885,7 @@ async def add_channel_get_id(message: types.Message, state: FSMContext):
                 parse_mode="Markdown"
             )
             return
-       � username_input = "@" + path
+        username_input = "@" + path
         chat_id = username_input
     elif raw.lstrip("-").isdigit():
         chat_id = int(raw)
@@ -2100,7 +2100,7 @@ async def list_del_channels(message: types.Message, state: FSMContext):
     ]
     await message.answer(
         "O'chirmoqchi bo'lgan kanalingizni tanlang:",
-        reply_markup=InlineKeyboardMarkup(inl�ine_keyboard=buttons)
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
 
 @dp.callback_query(F.data.startswith("del_ch_"))
